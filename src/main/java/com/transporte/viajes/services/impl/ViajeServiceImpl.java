@@ -16,6 +16,7 @@ import com.transporte.viajes.repositories.TipoRepository;
 import com.transporte.viajes.repositories.ViajeRepository;
 import com.transporte.viajes.services.ViajeService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Sort;
@@ -58,13 +59,16 @@ public class ViajeServiceImpl implements ViajeService {
     @Autowired
     private final GetParaderoClient getParaderoClient;
 
+    private final RabbitTemplate rabbitTemplate;
+
     public ViajeServiceImpl(ParaderosClient paraderosClient, UsuarioClient usuarioClient, ClienteClient clienteClient,
-                            ConductorClient conductorClient, GetParaderoClient getParaderoClient) {
+                            ConductorClient conductorClient, GetParaderoClient getParaderoClient, RabbitTemplate rabbitTemplate) {
         this.paraderosClient = paraderosClient;
         this.usuarioClient = usuarioClient;
         this.clienteClient = clienteClient;
         this.conductorClient = conductorClient;
         this.getParaderoClient = getParaderoClient;
+        this.rabbitTemplate = rabbitTemplate;
     }
 
     @Override
@@ -239,6 +243,9 @@ public class ViajeServiceImpl implements ViajeService {
         response.setEstatus(pago.getEstatus());
         response.setCosto(pagoTotal);
         log.info("se mandan los lugares al microservicio de pagos para poder realizar el pago");
+        var viajePago = new EventoPago(response.getId(), cliente.getId(), request.getUsuarioId(), response.getCosto(), PagoStatus.CREADO);
+        rabbitTemplate.convertAndSend("evento-pago", "viaje.creado", viajePago); //routingkey=viaje.creado
+        log.info("se regresa la respuesta");
         return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.VIAJE_CREATED, response);
     }
 
@@ -389,5 +396,25 @@ public class ViajeServiceImpl implements ViajeService {
         });
         log.info("se regresa la lista de viajes cancelados");
         return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, response);
+    }
+
+    @Override
+    @Transactional
+    public void actualizaViaje(EventoViaje eventoViaje) {
+        log.info("se actualiza el viaje {} con estatus {}", eventoViaje.viajeId(), eventoViaje.estatus());
+        Optional<Viaje> viajeOpt = viajeRepository.findById(eventoViaje.viajeId());
+        if (viajeOpt.isEmpty()) {
+            log.info("no se puede actualizar porqué no existe el viaje");
+        }
+        Viaje viaje = viajeOpt.get();
+        Pago pago = Pago.builder()
+                .estatus(eventoViaje.estatus())
+                .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
+                .costo(eventoViaje.costo())
+                .viaje(viaje)
+                .build();
+        log.info("se guarda el estatus");
+        Pago pagoSaved = pagoRepository.save(pago);
+        log.info("el viaje se ha actualizado con estatus {}", pagoSaved.getEstatus());
     }
 }

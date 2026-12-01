@@ -2,7 +2,7 @@ spring:
   application:
     name: viajes
   config:
-    import: "optional:configserver:http://localhost:8888"
+    import: "configserver:${spring.cloud.config.uri}"
     cloud:
       config:
         fail-fast: true
