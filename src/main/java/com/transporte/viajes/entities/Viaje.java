@@ -5,7 +5,9 @@ import jakarta.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 import java.sql.Timestamp;
 import java.util.List;
@@ -36,8 +38,13 @@ public class Viaje {
     private Integer clienteId;
     @NotNull
     private Integer conductorId;
+    // Relaciones bidireccionales: fuera de toString/equals/hashCode para no entrar en recursión infinita
     @OneToOne(mappedBy = "viaje", cascade = CascadeType.ALL, orphanRemoval = true)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
     private Pago pago;
     @OneToMany(mappedBy = "viaje", cascade = CascadeType.ALL, orphanRemoval = true)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
     private List<Boleto> boletos;
 }

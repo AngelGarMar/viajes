@@ -1,6 +1,7 @@
 package com.transporte.viajes.services.impl;
 
 import com.transporte.viajes.clients.*;
+import com.transporte.viajes.configs.RabbitMQConfig;
 import com.transporte.viajes.constants.Constants;
 import com.transporte.viajes.dto.ViajeRequest;
 import com.transporte.viajes.dto.ViajeResponse;
@@ -10,32 +11,38 @@ import com.transporte.viajes.entities.Tipo;
 import com.transporte.viajes.entities.Viaje;
 import com.transporte.viajes.enums.PagoStatus;
 import com.transporte.viajes.models.*;
+import com.transporte.viajes.publishers.EventoPublisher;
 import com.transporte.viajes.repositories.BoletoRepository;
 import com.transporte.viajes.repositories.PagoRepository;
 import com.transporte.viajes.repositories.TipoRepository;
 import com.transporte.viajes.repositories.ViajeRepository;
 import com.transporte.viajes.services.ViajeService;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 @Service
 @Slf4j
 public class ViajeServiceImpl implements ViajeService {
+    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss");
+    private static final String NO_DISPONIBLE = "(no disponible)";
+
     @Autowired
     private ViajeRepository viajeRepository;
     @Autowired
@@ -59,16 +66,16 @@ public class ViajeServiceImpl implements ViajeService {
     @Autowired
     private final GetParaderoClient getParaderoClient;
 
-    private final RabbitTemplate rabbitTemplate;
+    private final EventoPublisher eventoPublisher;
 
     public ViajeServiceImpl(ParaderosClient paraderosClient, UsuarioClient usuarioClient, ClienteClient clienteClient,
-                            ConductorClient conductorClient, GetParaderoClient getParaderoClient, RabbitTemplate rabbitTemplate) {
+                            ConductorClient conductorClient, GetParaderoClient getParaderoClient, EventoPublisher eventoPublisher) {
         this.paraderosClient = paraderosClient;
         this.usuarioClient = usuarioClient;
         this.clienteClient = clienteClient;
         this.conductorClient = conductorClient;
         this.getParaderoClient = getParaderoClient;
-        this.rabbitTemplate = rabbitTemplate;
+        this.eventoPublisher = eventoPublisher;
     }
 
     @Override
@@ -109,6 +116,11 @@ public class ViajeServiceImpl implements ViajeService {
             return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.DRIVER_UNKNOWN, null);
         }
         Conductor conductor = objectMapper.convertValue(responseConductor.getData(), Conductor.class);
+        log.info("se revisa que el conductor tenga un vehículo activo");
+        if (conductor.getVehiculo() == null || conductor.getVehiculo().getEstatus() != 1) {
+            log.info("el conductor {} no tiene vehículo o está dado de baja", conductor.getId());
+            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.VEHICLE_INACTIVE, null);
+        }
         log.info("se revisa que los lugares sean mayores o iguales a cero");
         if (request.getLugaresAdulto() < 0 || request.getLugaresMenor() < 0 || request.getLugaresPaqueteria() < 0 ||
         request.getLugaresAdultoMayor() < 0 || request.getLugaresCortesia() < 0) {
@@ -121,110 +133,61 @@ public class ViajeServiceImpl implements ViajeService {
             log.info("la suma de los lugares es menor o igual a cero, no existen lugares a apartar");
             return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACES_INVALID, null);
         }
+        // Todo lo que puede responder ERROR se revisa ANTES del primer save: un return dentro de
+        // @Transactional no hace rollback y dejaría el viaje guardado a medias (sin boletos ni pago).
+        log.info("se revisa que existan los tipos de boleto y se calcula el costo");
+        Map<Integer, Integer> lugaresPorTipo = new LinkedHashMap<>(); // el orden define la numeración de boletos
+        lugaresPorTipo.put(Constants.TIPO_BOLETO_ADULTO, request.getLugaresAdulto());
+        lugaresPorTipo.put(Constants.TIPO_BOLETO_MENOR, request.getLugaresMenor());
+        lugaresPorTipo.put(Constants.TIPO_BOLETO_PAQUETERIA, request.getLugaresPaqueteria());
+        lugaresPorTipo.put(Constants.TIPO_BOLETO_ADULTO_MAYOR, request.getLugaresAdultoMayor());
+        lugaresPorTipo.put(Constants.TIPO_BOLETO_CORTESIA, request.getLugaresCortesia());
+        Map<Integer, Tipo> tipos = new HashMap<>();
+        BigDecimal pagoTotal = BigDecimal.ZERO;
+        for (Map.Entry<Integer, Integer> lugares : lugaresPorTipo.entrySet()) {
+            Optional<Tipo> tipoOptional = tipoRepository.findById(lugares.getKey());
+            if (tipoOptional.isEmpty()) {
+                log.info("no existe el tipo de boleto {}", lugares.getKey());
+                return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
+            }
+            Tipo tipo = tipoOptional.get();
+            tipos.put(tipo.getId(), tipo);
+            pagoTotal = pagoTotal.add(tipo.getCosto().multiply(BigDecimal.valueOf(lugares.getValue())));
+        }
+        // A partir de aquí ya no hay returns de error: si algo falla, la excepción hace rollback de todo.
         log.info("se comienza a guardar el viaje");
+        Timestamp ahora = Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City")));
         Viaje viaje = Viaje.builder()
                 .origenId(request.getOrigenId())
                 .destinoId(request.getDestinoId())
                 .lugares(lugaresTotales)
-                .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                .estatus(1)
+                .creado(ahora)
+                .estatus(Constants.ESTATUS_ACTIVO)
                 .usuarioId(request.getUsuarioId())
                 .clienteId(request.getClienteId())
                 .conductorId(request.getConductorId())
                 .build();
         Viaje viajeSaved = viajeRepository.save(viaje);
         log.info("se comienzan a guardar los boletos");
+        List<Boleto> boletos = new ArrayList<>(lugaresTotales);
         int numero = 0;
-        double pagoTotal = 0.0;
-        Optional<Tipo> tipoOptional = tipoRepository.findById(1); // 1 = Adulto
-        if (tipoOptional.isEmpty()) {
-            log.info("no existe el tipo de boleto adulto");
-            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
+        for (Map.Entry<Integer, Integer> lugares : lugaresPorTipo.entrySet()) {
+            Tipo tipo = tipos.get(lugares.getKey());
+            for (int i = 0; i < lugares.getValue(); i++) {
+                boletos.add(Boleto.builder()
+                        .numero(++numero)
+                        .creado(ahora)
+                        .estatus(Constants.ESTATUS_ACTIVO)
+                        .viaje(viajeSaved)
+                        .tipo(tipo)
+                        .build());
+            }
         }
-        Tipo tipoAdulto = tipoOptional.get();
-        pagoTotal = pagoTotal + (tipoAdulto.getCosto() * request.getLugaresAdulto());
-        for (int i = 0 ; i < request.getLugaresAdulto() ; i++) {
-            Boleto boleto = Boleto.builder()
-                    .numero(++numero)
-                    .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                    .estatus(1)
-                    .viaje(viajeSaved)
-                    .tipo(tipoAdulto)
-                    .build();
-            boletoRepository.save(boleto);
-        }
-        tipoOptional = tipoRepository.findById(2); // 2 = Menor
-        if (tipoOptional.isEmpty()) {
-            log.info("no existe el tipo de boleto menor");
-            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
-        }
-        Tipo tipoMenor = tipoOptional.get();
-        pagoTotal = pagoTotal + (tipoMenor.getCosto() * request.getLugaresMenor());
-        for (int i = 0 ; i < request.getLugaresMenor() ; i++) {
-            Boleto boleto = Boleto.builder()
-                    .numero(++numero)
-                    .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                    .estatus(1)
-                    .viaje(viajeSaved)
-                    .tipo(tipoMenor)
-                    .build();
-            boletoRepository.save(boleto);
-        }
-        tipoOptional = tipoRepository.findById(3); // 3 = Paquetería
-        if (tipoOptional.isEmpty()) {
-            log.info("no existe el tipo de boleto paquetería");
-            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
-        }
-        Tipo tipoPaqueteria = tipoOptional.get();
-        pagoTotal = pagoTotal + (tipoPaqueteria.getCosto() * request.getLugaresPaqueteria());
-        for (int i = 0 ; i < request.getLugaresPaqueteria() ; i++) {
-            Boleto boleto = Boleto.builder()
-                    .numero(++numero)
-                    .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                    .estatus(1)
-                    .viaje(viajeSaved)
-                    .tipo(tipoPaqueteria)
-                    .build();
-            boletoRepository.save(boleto);
-        }
-        tipoOptional = tipoRepository.findById(4); // 4 = Adulto Mayor
-        if (tipoOptional.isEmpty()) {
-            log.info("no existe el tipo de boleto adulto mayor");
-            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
-        }
-        Tipo tipoMayor = tipoOptional.get();
-        pagoTotal = pagoTotal + (tipoMayor.getCosto() * request.getLugaresAdultoMayor());
-        for (int i = 0 ; i < request.getLugaresAdultoMayor() ; i++) {
-            Boleto boleto = Boleto.builder()
-                    .numero(++numero)
-                    .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                    .estatus(1)
-                    .viaje(viajeSaved)
-                    .tipo(tipoMayor)
-                    .build();
-            boletoRepository.save(boleto);
-        }
-        tipoOptional = tipoRepository.findById(5); // 5 = Cortesía
-        if (tipoOptional.isEmpty()) {
-            log.info("no existe el tipo de boleto cortesia");
-            return new ResponseService(Constants.RESPONSE_TYPE_ERROR, Constants.PLACE_TYPE_UNKNOWN, null);
-        }
-        Tipo tipoCortesia = tipoOptional.get();
-        pagoTotal = pagoTotal + (tipoCortesia.getCosto() * request.getLugaresCortesia());
-        for (int i = 0 ; i < request.getLugaresCortesia() ; i++) {
-            Boleto boleto = Boleto.builder()
-                    .numero(++numero)
-                    .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                    .estatus(1)
-                    .viaje(viajeSaved)
-                    .tipo(tipoCortesia)
-                    .build();
-            boletoRepository.save(boleto);
-        }
+        boletoRepository.saveAll(boletos);
         log.info("se comienza a guardar el registro del pago, aun no autorizado");
         Pago pago = Pago.builder()
                 .estatus(PagoStatus.CREADO)
-                .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
+                .creado(ahora)
                 .costo(pagoTotal)
                 .viaje(viajeSaved)
                 .build();
@@ -242,9 +205,9 @@ public class ViajeServiceImpl implements ViajeService {
         response.setConductor(conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno());
         response.setEstatus(pago.getEstatus());
         response.setCosto(pagoTotal);
-        log.info("se mandan los lugares al microservicio de pagos para poder realizar el pago");
+        log.info("se programa el aviso a pagos para cuando se confirme la transacción");
         var viajePago = new EventoPago(response.getId(), cliente.getId(), request.getUsuarioId(), response.getCosto(), PagoStatus.CREADO);
-        rabbitTemplate.convertAndSend("evento-pago", "viaje.creado", viajePago); //routingkey=viaje.creado
+        eventoPublisher.publicarAlConfirmar(RabbitMQConfig.EXCHANGE_NAME, RabbitMQConfig.RK_VIAJE_CREADO, viajePago);
         log.info("se regresa la respuesta");
         return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.VIAJE_CREATED, response);
     }
@@ -252,150 +215,108 @@ public class ViajeServiceImpl implements ViajeService {
     @Override
     @Transactional(readOnly = true)
     public ResponseService getAllViajes() {
-        log.info("se comienzan a extraer todos los viajes");
-        List<Viaje> viajes = viajeRepository.findAll(Sort.by(Sort.Direction.ASC, "id"));
-        if (viajes.isEmpty()) {
-            log.info("no existen viajes a mostrar");
-            return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, viajes);
-        }
-        log.info("se comienza a crear la lista para mostrar los viajes");
-        ObjectMapper objectMapper = new ObjectMapper();
-        List<ViajeResponse> response = new ArrayList<>();
-        viajes.forEach(viaje -> {
-            ViajeResponse viajeResponse = new ViajeResponse();
-            viajeResponse.setId(viaje.getId());
-            Paradero paraderoOrigen = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getOrigenId()).getData(), Paradero.class);
-            viajeResponse.setOrigen(paraderoOrigen.getNombre());
-            Paradero paraderoDestino = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getDestinoId()).getData(), Paradero.class);
-            viajeResponse.setDestino(paraderoDestino.getNombre());
-            viajeResponse.setLugares(viaje.getLugares());
-            LocalDateTime dateTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(viaje.getCreado().getTime()), ZoneId.systemDefault());
-            DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss");
-            viajeResponse.setCreado(dateTime.format(formatter));
-            Cliente cliente = objectMapper.convertValue(clienteClient.getCliente(viaje.getClienteId()).getData(), Cliente.class);
-            viajeResponse.setCliente(cliente.getNombre() + " " + cliente.getApaterno() + " " + cliente.getAmaterno());
-            Conductor conductor = objectMapper.convertValue(conductorClient.getConductor(viaje.getConductorId()).getData(), Conductor.class);
-            viajeResponse.setConductor(conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno());
-            Pago pago = pagoRepository.getByViaje(viaje).get();
-            viajeResponse.setEstatus(pago.getEstatus());
-            viajeResponse.setCosto(pago.getCosto());
-            response.add(viajeResponse);
-        });
-        log.info("se regresa la lista de viajes");
-        return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, response);
+        return listarViajes(null);
     }
 
     @Override
     @Transactional(readOnly = true)
     public ResponseService getAllViajesCreados() {
-        log.info("se comienzan a extraer todos los viajes creados");
-        List<Viaje> viajes = viajeRepository.findAll(Sort.by(Sort.Direction.ASC, "id"));
-        if (viajes.isEmpty()) {
-            log.info("no existen viajes a mostrar");
-            return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, viajes);
-        }
-        log.info("se comienza a crear la lista para mostrar los viajes creados");
-        ObjectMapper objectMapper = new ObjectMapper();
-        List<ViajeResponse> response = new ArrayList<>();
-        viajes.forEach(viaje -> {
-            ViajeResponse viajeResponse = new ViajeResponse();
-            Pago pago = pagoRepository.getByViaje(viaje).get();
-            if (pago.getEstatus().equals(PagoStatus.CREADO)) {
-                viajeResponse.setEstatus(pago.getEstatus());
-                viajeResponse.setCosto(pago.getCosto());
-                viajeResponse.setId(viaje.getId());
-                Paradero paraderoOrigen = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getOrigenId()).getData(), Paradero.class);
-                viajeResponse.setOrigen(paraderoOrigen.getNombre());
-                Paradero paraderoDestino = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getDestinoId()).getData(), Paradero.class);
-                viajeResponse.setDestino(paraderoDestino.getNombre());
-                viajeResponse.setLugares(viaje.getLugares());
-                LocalDateTime dateTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(viaje.getCreado().getTime()), ZoneId.systemDefault());
-                DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss");
-                viajeResponse.setCreado(dateTime.format(formatter));
-                Cliente cliente = objectMapper.convertValue(clienteClient.getCliente(viaje.getClienteId()).getData(), Cliente.class);
-                viajeResponse.setCliente(cliente.getNombre() + " " + cliente.getApaterno() + " " + cliente.getAmaterno());
-                Conductor conductor = objectMapper.convertValue(conductorClient.getConductor(viaje.getConductorId()).getData(), Conductor.class);
-                viajeResponse.setConductor(conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno());
-                response.add(viajeResponse);
-            }
-        });
-        log.info("se regresa la lista de viajes creados");
-        return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, response);
+        return listarViajes(PagoStatus.CREADO);
     }
 
     @Override
     @Transactional(readOnly = true)
     public ResponseService getAllViajesConfirmados() {
-        log.info("se comienzan a extraer todos los viajes confirmados");
-        List<Viaje> viajes = viajeRepository.findAll(Sort.by(Sort.Direction.ASC, "id"));
-        if (viajes.isEmpty()) {
-            log.info("no existen viajes a mostrar");
-            return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, viajes);
-        }
-        log.info("se comienza a crear la lista para mostrar los viajes confirmados");
-        ObjectMapper objectMapper = new ObjectMapper();
-        List<ViajeResponse> response = new ArrayList<>();
-        viajes.forEach(viaje -> {
-            ViajeResponse viajeResponse = new ViajeResponse();
-            Pago pago = pagoRepository.getByViaje(viaje).get();
-            if (pago.getEstatus().equals(PagoStatus.PAGO_CONFIRMADO)) {
-                viajeResponse.setEstatus(pago.getEstatus());
-                viajeResponse.setCosto(pago.getCosto());
-                viajeResponse.setId(viaje.getId());
-                Paradero paraderoOrigen = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getOrigenId()).getData(), Paradero.class);
-                viajeResponse.setOrigen(paraderoOrigen.getNombre());
-                Paradero paraderoDestino = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getDestinoId()).getData(), Paradero.class);
-                viajeResponse.setDestino(paraderoDestino.getNombre());
-                viajeResponse.setLugares(viaje.getLugares());
-                LocalDateTime dateTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(viaje.getCreado().getTime()), ZoneId.systemDefault());
-                DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss");
-                viajeResponse.setCreado(dateTime.format(formatter));
-                Cliente cliente = objectMapper.convertValue(clienteClient.getCliente(viaje.getClienteId()).getData(), Cliente.class);
-                viajeResponse.setCliente(cliente.getNombre() + " " + cliente.getApaterno() + " " + cliente.getAmaterno());
-                Conductor conductor = objectMapper.convertValue(conductorClient.getConductor(viaje.getConductorId()).getData(), Conductor.class);
-                viajeResponse.setConductor(conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno());
-                response.add(viajeResponse);
-            }
-        });
-        log.info("se regresa la lista de viajes confirmados");
-        return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, response);
+        return listarViajes(PagoStatus.PAGO_CONFIRMADO);
     }
 
     @Override
+    @Transactional(readOnly = true)
     public ResponseService getAllViajesCancelados() {
-        log.info("se comienzan a extraer todos los viajes cancelados");
-        List<Viaje> viajes = viajeRepository.findAll(Sort.by(Sort.Direction.ASC, "id"));
+        return listarViajes(PagoStatus.CANCELADO);
+    }
+
+    /**
+     * Arma el listado de viajes, opcionalmente filtrado por el estatus del pago (null = todos).
+     * Antes se hacían 4 llamadas HTTP y 1 consulta de pago por cada viaje; ahora:
+     * - el filtro y el pago se resuelven en una sola consulta (join fetch),
+     * - los paraderos se piden una sola vez como catálogo,
+     * - cada cliente y conductor distinto se consulta una sola vez.
+     */
+    private ResponseService listarViajes(PagoStatus estatus) {
+        String etiqueta = estatus == null ? "todos" : estatus.name();
+        log.info("se comienzan a extraer los viajes ({})", etiqueta);
+        List<Viaje> viajes = estatus == null
+                ? viajeRepository.findAllConPago()
+                : viajeRepository.findAllConPagoPorEstatus(estatus);
         if (viajes.isEmpty()) {
-            log.info("no existen viajes a mostrar");
-            return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, viajes);
+            log.info("no existen viajes a mostrar ({})", etiqueta);
+            return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, List.of());
         }
-        log.info("se comienza a crear la lista para mostrar los viajes cancelados");
         ObjectMapper objectMapper = new ObjectMapper();
-        List<ViajeResponse> response = new ArrayList<>();
-        viajes.forEach(viaje -> {
+        Map<Integer, String> paraderos = obtenerParaderos(objectMapper);
+        Map<Integer, String> clientes = new HashMap<>();
+        Map<Integer, String> conductores = new HashMap<>();
+        List<ViajeResponse> response = new ArrayList<>(viajes.size());
+        for (Viaje viaje : viajes) {
             ViajeResponse viajeResponse = new ViajeResponse();
-            Pago pago = pagoRepository.getByViaje(viaje).get();
-            if (pago.getEstatus().equals(PagoStatus.CANCELADO)) {
+            viajeResponse.setId(viaje.getId());
+            viajeResponse.setOrigen(paraderos.getOrDefault(viaje.getOrigenId(), NO_DISPONIBLE));
+            viajeResponse.setDestino(paraderos.getOrDefault(viaje.getDestinoId(), NO_DISPONIBLE));
+            viajeResponse.setLugares(viaje.getLugares());
+            viajeResponse.setCreado(formatearFecha(viaje.getCreado()));
+            viajeResponse.setCliente(clientes.computeIfAbsent(viaje.getClienteId(), id -> nombreCliente(id, objectMapper)));
+            viajeResponse.setConductor(conductores.computeIfAbsent(viaje.getConductorId(), id -> nombreConductor(id, objectMapper)));
+            Pago pago = viaje.getPago();
+            if (pago != null) {
                 viajeResponse.setEstatus(pago.getEstatus());
                 viajeResponse.setCosto(pago.getCosto());
-                viajeResponse.setId(viaje.getId());
-                Paradero paraderoOrigen = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getOrigenId()).getData(), Paradero.class);
-                viajeResponse.setOrigen(paraderoOrigen.getNombre());
-                Paradero paraderoDestino = objectMapper.convertValue(getParaderoClient.getParadero(viaje.getDestinoId()).getData(), Paradero.class);
-                viajeResponse.setDestino(paraderoDestino.getNombre());
-                viajeResponse.setLugares(viaje.getLugares());
-                LocalDateTime dateTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(viaje.getCreado().getTime()), ZoneId.systemDefault());
-                DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss");
-                viajeResponse.setCreado(dateTime.format(formatter));
-                Cliente cliente = objectMapper.convertValue(clienteClient.getCliente(viaje.getClienteId()).getData(), Cliente.class);
-                viajeResponse.setCliente(cliente.getNombre() + " " + cliente.getApaterno() + " " + cliente.getAmaterno());
-                Conductor conductor = objectMapper.convertValue(conductorClient.getConductor(viaje.getConductorId()).getData(), Conductor.class);
-                viajeResponse.setConductor(conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno());
-                response.add(viajeResponse);
             }
-        });
-        log.info("se regresa la lista de viajes cancelados");
+            response.add(viajeResponse);
+        }
+        log.info("se regresan {} viajes ({}); consultas remotas: 1 paraderos, {} clientes, {} conductores",
+                response.size(), etiqueta, clientes.size(), conductores.size());
         return new ResponseService(Constants.RESPONSE_TYPE_SUCCESS, Constants.GET_TRAVELS, response);
+    }
+
+    /** Catálogo de paraderos activos (id → nombre) en una sola llamada. */
+    private Map<Integer, String> obtenerParaderos(ObjectMapper objectMapper) {
+        Map<Integer, String> paraderos = new HashMap<>();
+        ResponseService respuesta = getParaderoClient.getParaderos();
+        if (respuesta != null && Constants.RESPONSE_TYPE_SUCCESS.equals(respuesta.getResponseType())
+                && respuesta.getData() instanceof List<?> lista) {
+            for (Object item : lista) {
+                Paradero paradero = objectMapper.convertValue(item, Paradero.class);
+                paraderos.put(paradero.getId(), paradero.getNombre());
+            }
+        } else {
+            log.info("no se pudo obtener el catálogo de paraderos");
+        }
+        return paraderos;
+    }
+
+    private String nombreCliente(Integer clienteId, ObjectMapper objectMapper) {
+        ResponseService respuesta = clienteClient.getCliente(clienteId);
+        if (respuesta == null || !Constants.RESPONSE_TYPE_SUCCESS.equals(respuesta.getResponseType()) || respuesta.getData() == null) {
+            log.info("el cliente {} no está disponible", clienteId);
+            return NO_DISPONIBLE;
+        }
+        Cliente cliente = objectMapper.convertValue(respuesta.getData(), Cliente.class);
+        return cliente.getNombre() + " " + cliente.getApaterno() + " " + cliente.getAmaterno();
+    }
+
+    private String nombreConductor(Integer conductorId, ObjectMapper objectMapper) {
+        ResponseService respuesta = conductorClient.getConductor(conductorId);
+        if (respuesta == null || !Constants.RESPONSE_TYPE_SUCCESS.equals(respuesta.getResponseType()) || respuesta.getData() == null) {
+            log.info("el conductor {} no está disponible", conductorId);
+            return NO_DISPONIBLE;
+        }
+        Conductor conductor = objectMapper.convertValue(respuesta.getData(), Conductor.class);
+        return conductor.getNombre() + " " + conductor.getApaterno() + " " + conductor.getAmaterno();
+    }
+
+    private static String formatearFecha(Timestamp fecha) {
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(fecha.getTime()), ZoneId.systemDefault()).format(FORMATO_FECHA);
     }
 
     @Override
@@ -405,16 +326,30 @@ public class ViajeServiceImpl implements ViajeService {
         Optional<Viaje> viajeOpt = viajeRepository.findById(eventoViaje.viajeId());
         if (viajeOpt.isEmpty()) {
             log.info("no se puede actualizar porqué no existe el viaje");
+        } else {
+            Viaje viaje = viajeOpt.get();
+            Timestamp ahora = Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City")));
+            // Un viaje tiene un solo pago (@OneToOne): se actualiza el existente en lugar de insertar otro,
+            // porque un segundo registro rompe getByViaje y la carga del viaje.
+            Pago pago = pagoRepository.getByViaje(viaje)
+                    .map(existente -> {
+                        log.info("se actualiza el pago {} de {} a {}", existente.getId(), existente.getEstatus(), eventoViaje.estatus());
+                        existente.setEstatus(eventoViaje.estatus());
+                        existente.setModificado(ahora);
+                        return existente;
+                    })
+                    .orElseGet(() -> {
+                        log.info("el viaje no tenía pago registrado, se crea uno");
+                        return Pago.builder()
+                                .estatus(eventoViaje.estatus())
+                                .creado(ahora)
+                                .costo(eventoViaje.costo())
+                                .viaje(viaje)
+                                .build();
+                    });
+            log.info("se guarda el estatus");
+            Pago pagoSaved = pagoRepository.save(pago);
+            log.info("el viaje se ha actualizado con estatus {}", pagoSaved.getEstatus());
         }
-        Viaje viaje = viajeOpt.get();
-        Pago pago = Pago.builder()
-                .estatus(eventoViaje.estatus())
-                .creado(Timestamp.valueOf(LocalDateTime.now(ZoneId.of("America/Mexico_City"))))
-                .costo(eventoViaje.costo())
-                .viaje(viaje)
-                .build();
-        log.info("se guarda el estatus");
-        Pago pagoSaved = pagoRepository.save(pago);
-        log.info("el viaje se ha actualizado con estatus {}", pagoSaved.getEstatus());
     }
 }

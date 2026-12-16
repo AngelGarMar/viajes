@@ -5,7 +5,9 @@ import jakarta.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 import java.sql.Timestamp;
 
@@ -26,8 +28,12 @@ public class Boleto {
     private Integer estatus;
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "viajes_id")
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
     private Viaje viaje;
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "tipos_id")
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
     private Tipo tipo;
 }

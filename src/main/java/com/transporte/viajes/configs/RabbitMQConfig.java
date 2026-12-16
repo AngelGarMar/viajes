@@ -11,7 +11,13 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration
 public class RabbitMQConfig { //1 se crea para mandar el mensaje al micro de pagos
+    // Deben coincidir con pagos/.../configs/RabbitMQConfig
     public static final String EXCHANGE_NAME = "evento-pago";
+    public static final String RK_VIAJE_CREADO = "viaje.creado";      // viajes → pagos
+    public static final String RK_VIAJE_PAGADO = "viaje.pagado";      // pagos → viajes
+    public static final String RK_VIAJE_CANCELADO = "viaje.cancelado"; // pagos → viajes
+    public static final String QUEUE_PAGO_CONFIRMADO = "pago-confirmado-queue";
+    public static final String QUEUE_PAGO_CANCELADO = "pago-cancelado-queue";
 
     @Bean
     public MessageConverter messageConverter() { //1
@@ -25,21 +31,21 @@ public class RabbitMQConfig { //1 se crea para mandar el mensaje al micro de pag
 
     @Bean
     public Queue pagoConfirmadoQueue() {
-        return new Queue("pago-confirmado-queue", true);
+        return new Queue(QUEUE_PAGO_CONFIRMADO, true);
     } //2 recibe el mensaje de pagos
 
     @Bean
     public Binding confirmadoBinding(Queue pagoConfirmadoQueue, TopicExchange pagoEventoExchange) {
-        return BindingBuilder.bind(pagoConfirmadoQueue).to(pagoEventoExchange).with("viaje.pagado");
+        return BindingBuilder.bind(pagoConfirmadoQueue).to(pagoEventoExchange).with(RK_VIAJE_PAGADO);
     } //2
 
     @Bean
     public Queue pagoCanceladoQueue() {
-        return new Queue("pago-cancelado-queue", true);
+        return new Queue(QUEUE_PAGO_CANCELADO, true);
     } //3 recibe el mensaje de pagos
 
     @Bean
     public Binding canceladoBinding(Queue pagoCanceladoQueue, TopicExchange pagoEventoExchange) {
-        return BindingBuilder.bind(pagoCanceladoQueue).to(pagoEventoExchange).with("viaje.cancelado");
+        return BindingBuilder.bind(pagoCanceladoQueue).to(pagoEventoExchange).with(RK_VIAJE_CANCELADO);
     } //3
 }

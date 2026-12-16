@@ -4,6 +4,7 @@ import com.transporte.viajes.enums.PagoStatus;
 import lombok.Data;
 
 import java.io.Serializable;
+import java.math.BigDecimal;
 
 @Data
 public class ViajeResponse implements Serializable {
@@ -15,5 +16,5 @@ public class ViajeResponse implements Serializable {
     private String cliente;
     private String conductor;
     private PagoStatus estatus;
-    private double costo;
+    private BigDecimal costo;
 }

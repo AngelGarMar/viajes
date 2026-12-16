@@ -8,8 +8,8 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.math.BigDecimal;
 import java.sql.Timestamp;
-import java.util.List;
 
 @Entity
 @Table(name = "tipos")
@@ -28,7 +28,8 @@ public class Tipo {
     @NotNull
     private Integer estatus;
     @NotNull
-    private Float costo;
-    @OneToMany(mappedBy = "tipo", cascade = CascadeType.ALL, orphanRemoval = true)
-    private List<Boleto> boletos;
+    @Column(precision = 10, scale = 2)
+    private BigDecimal costo;
+    // Sin colección de boletos: no se usaba y, con cascade ALL + orphanRemoval, borrar un tipo del
+    // catálogo borraba todos sus boletos. La relación se navega desde Boleto.tipo.
 }
